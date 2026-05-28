@@ -1,103 +1,137 @@
 import logging
+from datetime import datetime
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
-    Application,
-    CallbackQueryHandler,
-    CommandHandler,
-    ContextTypes,
-    ConversationHandler,
-    MessageHandler,
-    filters,
+    Application, CallbackQueryHandler, CommandHandler,
+    ContextTypes, ConversationHandler, MessageHandler, filters,
 )
 
 import database as db
-from config import BOT_TOKEN
+from config import BOT_TOKEN, USER_NICKNAMES
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# ── Conversation states ───────────────────────────────────────────────────────
-T_CATEGORY, T_AMOUNT, T_NOTE = range(3)   # transaction flow
-B_TYPE, B_AMOUNT = range(2)               # budget flow
+# ── States ────────────────────────────────────────────────────────────────────
+T_CATEGORY, T_AMOUNT, T_NOTE, T_WHO = range(4)
+B_TYPE, B_AMOUNT = range(2)
 
-# ── Categories ────────────────────────────────────────────────────────────────
+# ── Data ──────────────────────────────────────────────────────────────────────
 EXPENSE_CATS = [
-    ("🍔 Їжа",       "food"),
-    ("🚗 Транспорт", "transport"),
-    ("🏠 Житло",     "housing"),
-    ("🎮 Розваги",   "entertainment"),
-    ("💊 Здоров'я",  "health"),
-    ("🛍️ Покупки",   "shopping"),
-    ("📝 Інше",      "other"),
+    ("🍔 Їжа", "food"), ("🚗 Транспорт", "transport"), ("🏠 Житло", "housing"),
+    ("🎮 Розваги", "entertainment"), ("💊 Здоров'я", "health"),
+    ("🛍️ Покупки", "shopping"), ("📝 Інше", "other"),
 ]
-
 INCOME_CATS = [
-    ("💼 Зарплата",   "salary"),
-    ("💻 Фріланс",    "freelance"),
-    ("🎁 Подарунок",  "gift"),
-    ("📈 Інвестиції", "investment"),
-    ("📝 Інше",       "other"),
+    ("💼 Зарплата", "salary"), ("💻 Фріланс", "freelance"),
+    ("🎁 Подарунок", "gift"), ("📈 Інвестиції", "investment"), ("📝 Інше", "other"),
 ]
-
 CAT_NAMES = {
-    "food":          "🍔 Їжа",
-    "transport":     "🚗 Транспорт",
-    "housing":       "🏠 Житло",
-    "entertainment": "🎮 Розваги",
-    "health":        "💊 Здоров'я",
-    "shopping":      "🛍️ Покупки",
-    "salary":        "💼 Зарплата",
-    "freelance":     "💻 Фріланс",
-    "gift":          "🎁 Подарунок",
-    "investment":    "📈 Інвестиції",
-    "other":         "📝 Інше",
+    "food": "🍔 Їжа", "transport": "🚗 Транспорт", "housing": "🏠 Житло",
+    "entertainment": "🎮 Розваги", "health": "💊 Здоров'я", "shopping": "🛍️ Покупки",
+    "salary": "💼 Зарплата", "freelance": "💻 Фріланс", "gift": "🎁 Подарунок",
+    "investment": "📈 Інвестиції", "other": "📝 Інше",
 }
+MONTHS_UK = {
+    1: "Січень", 2: "Лютий", 3: "Березень", 4: "Квітень",
+    5: "Травень", 6: "Червень", 7: "Липень", 8: "Серпень",
+    9: "Вересень", 10: "Жовтень", 11: "Листопад", 12: "Грудень",
+}
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+def uname(tg_id: int) -> str:
+    if tg_id in USER_NICKNAMES:
+        return USER_NICKNAMES[tg_id]
+    u = db.get_user(tg_id)
+    return (u["first_name"] or u["username"] or "?") if u else "?"
+
+
+def wallet_label(wallet: str) -> str:
+    if not wallet or wallet == "general":
+        return "🏦 Загальний"
+    try:
+        return f"👤 {uname(int(wallet))}"
+    except (ValueError, TypeError):
+        return "❓"
+
+
+def prev_ym(y, m):
+    return (y - 1, 12) if m == 1 else (y, m - 1)
+
+
+def next_ym(y, m):
+    return (y + 1, 1) if m == 12 else (y, m + 1)
+
+
+def now_ym():
+    n = datetime.now()
+    return n.year, n.month
+
+
+def is_current_month(y, m):
+    ny, nm = now_ym()
+    return y == ny and m == nm
 
 
 # ── Keyboards ─────────────────────────────────────────────────────────────────
 def main_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton("💰 Баланс", callback_data="balance")],
         [
-            InlineKeyboardButton("➖ Витрата",       callback_data="add_expense"),
-            InlineKeyboardButton("➕ Дохід",          callback_data="add_income"),
+            InlineKeyboardButton("➖ Витрата", callback_data="add_expense"),
+            InlineKeyboardButton("➕ Дохід",   callback_data="add_income"),
         ],
-        [
-            InlineKeyboardButton("💰 Баланс",         callback_data="balance"),
-            InlineKeyboardButton("📊 Статистика",     callback_data="stats"),
-        ],
-        [
-            InlineKeyboardButton("📋 Останні записи", callback_data="recent"),
-            InlineKeyboardButton("⚙️ Бюджет",         callback_data="budget"),
-        ],
-        [
-            InlineKeyboardButton("🗑 Скасувати останній запис", callback_data="undo"),
-        ],
+        [InlineKeyboardButton("📊 Статистика", callback_data="stats_who")],
+        [InlineKeyboardButton("⚙️ Налаштування", callback_data="settings")],
     ])
 
 
 def cat_kb(t_type: str) -> InlineKeyboardMarkup:
     cats = EXPENSE_CATS if t_type == "expense" else INCOME_CATS
     rows, row = [], []
-    for i, (label, code) in enumerate(cats):
+    for label, code in cats:
         row.append(InlineKeyboardButton(label, callback_data=f"cat_{code}"))
         if len(row) == 2:
-            rows.append(row)
-            row = []
+            rows.append(row); row = []
     if row:
         rows.append(row)
     rows.append([InlineKeyboardButton("❌ Скасувати", callback_data="cancel_to_menu")])
     return InlineKeyboardMarkup(rows)
 
 
-def back_cancel_kb(back_data: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 Назад",      callback_data=back_data),
-        InlineKeyboardButton("❌ Скасувати",  callback_data="cancel_to_menu"),
-    ]])
+def who_kb() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton("🏦 Загальний", callback_data="who_general")]]
+    for u in db.get_all_users():
+        tg_id = u["telegram_id"]
+        rows.append([InlineKeyboardButton(f"👤 {uname(tg_id)}", callback_data=f"who_{tg_id}")])
+    rows.append([InlineKeyboardButton("❌ Скасувати", callback_data="cancel_to_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def stats_who_kb() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton("🏦 Загальний (всі)", callback_data="sw|general")]]
+    for u in db.get_all_users():
+        tg_id = u["telegram_id"]
+        rows.append([InlineKeyboardButton(f"👤 {uname(tg_id)}", callback_data=f"sw|{tg_id}")])
+    rows.append([InlineKeyboardButton("🔙 Назад", callback_data="main_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def stats_nav_kb(wallet: str, year: int, month: int) -> InlineKeyboardMarkup:
+    py, pm = prev_ym(year, month)
+    ny, nm = next_ym(year, month)
+    fwd = is_current_month(year, month)
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("◀️", callback_data=f"sm|{wallet}|{py}|{pm:02d}"),
+            InlineKeyboardButton(f"{MONTHS_UK[month]} {year}", callback_data="noop"),
+            InlineKeyboardButton("·" if fwd else "▶️",
+                                 callback_data="noop" if fwd else f"sm|{wallet}|{ny}|{nm:02d}"),
+        ],
+        [InlineKeyboardButton("🔙 Назад", callback_data="stats_who")],
+    ])
 
 
 # ── /start ────────────────────────────────────────────────────────────────────
@@ -105,18 +139,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     db_user = db.get_or_create_user(user.id, user.username or "", user.first_name or "")
     if db_user is None:
-        await update.message.reply_text(
-            "❌ Бот вже має двох зареєстрованих користувачів.\n"
-            "Зверніться до власника бота."
-        )
+        await update.message.reply_text("❌ Бот вже має двох зареєстрованих користувачів.")
         return
-    await update.message.reply_text(
-        f"Привіт, {user.first_name}! 👋\n\nОберіть дію:",
-        reply_markup=main_kb(),
-    )
+    name = USER_NICKNAMES.get(user.id) or user.first_name
+    await update.message.reply_text(f"Привіт, {name}! 👋\n\nОберіть дію:", reply_markup=main_kb())
 
 
-# ── Common callbacks ──────────────────────────────────────────────────────────
+# ── Common ────────────────────────────────────────────────────────────────────
 async def cancel_to_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -137,8 +166,46 @@ async def main_menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text("Оберіть дію:", reply_markup=main_kb())
 
 
+async def noop_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+
+
+# ── Balance ───────────────────────────────────────────────────────────────────
+async def balance_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    year, month = now_ym()
+
+    gen_budget  = db.get_general_budget()
+    gen_stats   = db.get_stats(wallet="general", year=year, month=month)
+    users       = db.get_all_users()
+
+    text = f"💰 *Баланс — {MONTHS_UK[month]} {year}*\n\n"
+
+    def budget_line(label, budget, expenses):
+        remaining = budget - expenses
+        if budget > 0:
+            return f"{label}\n  залишок `{remaining:,.0f}` / `{budget:,.0f} грн`\n"
+        return f"{label}\n  витрачено `{expenses:,.0f} грн`\n"
+
+    text += budget_line("🏦 *Загальний:*", gen_budget, gen_stats["expenses"])
+
+    for u in users:
+        tg_id  = u["telegram_id"]
+        stats  = db.get_stats(wallet=str(tg_id), year=year, month=month)
+        budget = u["budget"]
+        text  += budget_line(f"👤 *{uname(tg_id)}:*", budget, stats["expenses"])
+
+    await query.edit_message_text(
+        text, parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔙 Назад", callback_data="main_menu")
+        ]])
+    )
+
+
 # ── Transaction flow ──────────────────────────────────────────────────────────
-async def _start_transaction(update: Update, context: ContextTypes.DEFAULT_TYPE, t_type: str):
+async def _start_tx(update: Update, context: ContextTypes.DEFAULT_TYPE, t_type: str):
     query = update.callback_query
     await query.answer()
     if not db.get_user(update.effective_user.id):
@@ -149,18 +216,17 @@ async def _start_transaction(update: Update, context: ContextTypes.DEFAULT_TYPE,
     label = "Нова витрата" if t_type == "expense" else "Новий дохід"
     await query.edit_message_text(
         f"{emoji} *{label}*\n\nОберіть категорію:",
-        parse_mode="Markdown",
-        reply_markup=cat_kb(t_type),
+        parse_mode="Markdown", reply_markup=cat_kb(t_type),
     )
     return T_CATEGORY
 
 
 async def add_expense_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    return await _start_transaction(update, context, "expense")
+    return await _start_tx(update, context, "expense")
 
 
 async def add_income_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    return await _start_transaction(update, context, "income")
+    return await _start_tx(update, context, "income")
 
 
 async def category_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -168,11 +234,15 @@ async def category_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     cat = query.data.replace("cat_", "")
     context.user_data["category"] = cat
-    word = "витрату" if context.user_data["t_type"] == "expense" else "дохід"
+    t_type = context.user_data.get("t_type", "expense")
+    word = "витрату" if t_type == "expense" else "дохід"
     await query.edit_message_text(
         f"Категорія: *{CAT_NAMES.get(cat, cat)}*\n\nВведіть суму {word} (грн):",
         parse_mode="Markdown",
-        reply_markup=back_cancel_kb("back_to_cats"),
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔙 Назад",     callback_data="back_to_cats"),
+            InlineKeyboardButton("❌ Скасувати", callback_data="cancel_to_menu"),
+        ]]),
     )
     return T_AMOUNT
 
@@ -185,8 +255,7 @@ async def back_to_cats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     label = "Нова витрата" if t_type == "expense" else "Новий дохід"
     await query.edit_message_text(
         f"{emoji} *{label}*\n\nОберіть категорію:",
-        parse_mode="Markdown",
-        reply_markup=cat_kb(t_type),
+        parse_mode="Markdown", reply_markup=cat_kb(t_type),
     )
     return T_CATEGORY
 
@@ -198,16 +267,11 @@ async def amount_entered(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if amount <= 0:
             raise ValueError
     except ValueError:
-        await update.message.reply_text(
-            "❌ Некоректна сума. Введіть позитивне число (наприклад: 150 або 75.50):"
-        )
+        await update.message.reply_text("❌ Введіть позитивне число (наприклад: 150 або 75.50):")
         return T_AMOUNT
-
     context.user_data["amount"] = amount
-    cat_name = CAT_NAMES.get(context.user_data.get("category", ""), "")
     await update.message.reply_text(
-        f"Сума: *{amount:.2f} грн*\nКатегорія: {cat_name}\n\n"
-        "Додайте примітку або натисніть «Пропустити»:",
+        f"Сума: *{amount:.2f} грн*\n\nДодайте примітку або натисніть «Пропустити»:",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("⏭ Пропустити", callback_data="skip_note"),
@@ -218,40 +282,63 @@ async def amount_entered(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def note_entered(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    note = update.message.text.strip()
-    await _save_transaction(update.effective_chat.id, update.effective_user.id, context, note)
-    return ConversationHandler.END
+    context.user_data["note"] = update.message.text.strip()
+    await update.message.reply_text(
+        "Кому зарахувати?", reply_markup=who_kb()
+    )
+    return T_WHO
 
 
 async def skip_note_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer("Примітку пропущено")
-    await _save_transaction(update.effective_chat.id, update.effective_user.id, context, "")
+    context.user_data["note"] = ""
+    await query.edit_message_text("Кому зарахувати?", reply_markup=who_kb())
+    return T_WHO
+
+
+async def who_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    wallet = query.data.replace("who_", "")
+    context.user_data["wallet"] = wallet
+    await _save_transaction(update.effective_chat.id, update.effective_user.id, context)
     return ConversationHandler.END
 
 
-async def _save_transaction(chat_id: int, tg_id: int, context: ContextTypes.DEFAULT_TYPE, note: str):
+async def _save_transaction(chat_id: int, tg_id: int, context: ContextTypes.DEFAULT_TYPE):
     t_type   = context.user_data.get("t_type", "expense")
     amount   = context.user_data.get("amount", 0.0)
     category = context.user_data.get("category", "other")
-    cat_name = CAT_NAMES.get(category, category)
+    wallet   = context.user_data.get("wallet", "general")
+    note     = context.user_data.get("note", "")
 
-    db.add_transaction(tg_id, amount, t_type, category, note)
+    db.add_transaction(tg_id, amount, t_type, category, note, wallet)
 
     emoji     = "➖" if t_type == "expense" else "➕"
     type_text = "Витрата" if t_type == "expense" else "Дохід"
     note_line = f"\nПримітка: _{note}_" if note else ""
 
-    stats = db.get_user_stats(tg_id)
-    bal_emoji = "📈" if stats["balance"] >= 0 else "📉"
+    # Show remaining budget for chosen wallet
+    year, month = now_ym()
+    if wallet == "general":
+        budget = db.get_general_budget()
+    else:
+        u = db.get_user(int(wallet))
+        budget = u["budget"] if u else 0
+    stats = db.get_stats(wallet=wallet, year=year, month=month)
+    remaining = budget - stats["expenses"]
+    budget_line = (f"\n💰 Залишок бюджету: *{remaining:,.0f} грн*" if budget > 0
+                   else f"\n💰 Витрачено цього місяця: *{stats['expenses']:,.0f} грн*")
 
     await context.bot.send_message(
         chat_id=chat_id,
         text=(
             f"{emoji} *{type_text} збережено!*\n\n"
             f"Сума: *{amount:.2f} грн*\n"
-            f"Категорія: {cat_name}{note_line}\n\n"
-            f"{bal_emoji} Ваш баланс: *{stats['balance']:.2f} грн*"
+            f"Категорія: {CAT_NAMES.get(category, category)}\n"
+            f"Рахунок: {wallet_label(wallet)}{note_line}"
+            f"{budget_line}"
         ),
         parse_mode="Markdown",
         reply_markup=main_kb(),
@@ -259,208 +346,173 @@ async def _save_transaction(chat_id: int, tg_id: int, context: ContextTypes.DEFA
     context.user_data.clear()
 
 
-# ── Undo last transaction ─────────────────────────────────────────────────────
-async def undo_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    deleted = db.delete_last_transaction(update.effective_user.id)
-    if deleted:
-        stats = db.get_user_stats(update.effective_user.id)
-        text = (
-            f"🗑 Останній запис видалено.\n\n"
-            f"Ваш баланс: *{stats['balance']:.2f} грн*"
-        )
-    else:
-        text = "❌ Немає записів для видалення."
-    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=main_kb())
-
-
-# ── Balance ───────────────────────────────────────────────────────────────────
-async def balance_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    tg_id   = update.effective_user.id
-    db_user = db.get_user(tg_id)
-    if not db_user:
-        await query.edit_message_text("❌ Спочатку зареєструйтесь: /start")
-        return
-
-    my            = db.get_user_stats(tg_id)
-    total         = db.get_total_stats()
-    gen_budget    = db.get_general_budget()
-    personal_bud  = db_user["budget"]
-
-    def sign(b): return "📈" if b >= 0 else "📉"
-
-    text = (
-        f"💰 *Ваш баланс* ({db_user['first_name']})\n\n"
-        f"Доходи:  `{my['income']:>10.2f} грн`\n"
-        f"Витрати: `{my['expenses']:>10.2f} грн`\n"
-        f"Баланс:  `{my['balance']:>10.2f} грн` {sign(my['balance'])}\n"
-    )
-    if personal_bud > 0:
-        left = personal_bud - my["expenses"]
-        text += (
-            f"\nОсоб. бюджет:  `{personal_bud:.2f} грн`\n"
-            f"Залишок бюдж.: `{left:.2f} грн`\n"
-        )
-
-    text += (
-        f"\n━━━━━━━━━━━━━━━━━━\n"
-        f"👥 *Загальний* (обидва)\n\n"
-        f"Доходи:  `{total['income']:>10.2f} грн`\n"
-        f"Витрати: `{total['expenses']:>10.2f} грн`\n"
-        f"Баланс:  `{total['balance']:>10.2f} грн` {sign(total['balance'])}\n"
-    )
-    if gen_budget > 0:
-        left = gen_budget - total["expenses"]
-        text += (
-            f"\nЗаг. бюджет: `{gen_budget:.2f} грн`\n"
-            f"Залишок:     `{left:.2f} грн`\n"
-        )
-
-    await query.edit_message_text(
-        text,
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("🔙 Назад", callback_data="main_menu")
-        ]]),
-    )
-
-
 # ── Statistics ────────────────────────────────────────────────────────────────
-async def stats_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def stats_who_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    await query.edit_message_text(
+        "📊 *Статистика*\n\nОберіть чию статистику переглянути:",
+        parse_mode="Markdown", reply_markup=stats_who_kb(),
+    )
 
-    tg_id     = update.effective_user.id
-    cat_stats = db.get_category_stats(tg_id)
-    my        = db.get_user_stats(tg_id)
+
+async def stats_show_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+
+    if data.startswith("sw|"):
+        wallet = data[3:]
+        year, month = now_ym()
+    else:
+        # sm|wallet|year|month
+        parts = data.split("|")
+        wallet = parts[1]
+        year   = int(parts[2])
+        month  = int(parts[3])
+
+    db_wallet  = None if wallet == "general" else wallet
+    stats      = db.get_stats(wallet=db_wallet, year=year, month=month)
+    cat_stats  = db.get_category_stats(wallet=db_wallet, year=year, month=month)
+    display    = "🏦 Загальний (всі)" if wallet == "general" else f"👤 {uname(int(wallet))}"
 
     expenses = [(r["category"], r["total"]) for r in cat_stats if r["type"] == "expense"]
     incomes  = [(r["category"], r["total"]) for r in cat_stats if r["type"] == "income"]
 
-    text = "📊 *Ваша статистика*\n\n"
+    text = f"📊 *{display}*\n*{MONTHS_UK[month]} {year}*\n\n"
 
     if expenses:
-        text += f"➖ *Витрати:* `{my['expenses']:.2f} грн`\n"
+        text += f"➖ *Витрати:* `{stats['expenses']:.2f} грн`\n"
         for cat, total in expenses:
-            pct = (total / my["expenses"] * 100) if my["expenses"] else 0
+            pct = (total / stats["expenses"] * 100) if stats["expenses"] else 0
             text += f"  {CAT_NAMES.get(cat, cat)}: `{total:.2f}` _({pct:.0f}%)_\n"
 
     if incomes:
-        text += f"\n➕ *Доходи:* `{my['income']:.2f} грн`\n"
+        text += f"\n➕ *Доходи:* `{stats['income']:.2f} грн`\n"
         for cat, total in incomes:
-            pct = (total / my["income"] * 100) if my["income"] else 0
+            pct = (total / stats["income"] * 100) if stats["income"] else 0
             text += f"  {CAT_NAMES.get(cat, cat)}: `{total:.2f}` _({pct:.0f}%)_\n"
 
     if not expenses and not incomes:
-        text += "Поки що немає записів."
+        text += "Записів за цей місяць немає."
 
     await query.edit_message_text(
-        text,
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("🔙 Назад", callback_data="main_menu")
-        ]]),
+        text, parse_mode="Markdown",
+        reply_markup=stats_nav_kb(wallet, year, month),
     )
 
 
-# ── Recent transactions ───────────────────────────────────────────────────────
-async def recent_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ── Settings ──────────────────────────────────────────────────────────────────
+async def settings_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-
-    rows = db.get_all_recent_transactions(limit=15)
-    text = "📋 *Останні записи* (всі учасники)\n\n"
-
-    if not rows:
-        text += "Поки що немає записів."
-    else:
-        for r in rows:
-            emoji = "➖" if r["type"] == "expense" else "➕"
-            cat   = CAT_NAMES.get(r["category"], r["category"])
-            name  = r["first_name"] or r["username"] or "?"
-            note  = f" — _{r['note']}_" if r["note"] else ""
-            date  = r["created_at"][:10] if r["created_at"] else ""
-            text += f"{emoji} *{r['amount']:.2f}* {cat} [{name}]{note} `{date}`\n"
-
     await query.edit_message_text(
-        text,
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("🔙 Назад", callback_data="main_menu")
-        ]]),
-    )
-
-
-# ── Budget flow ───────────────────────────────────────────────────────────────
-async def _render_budget_menu(query, context: ContextTypes.DEFAULT_TYPE):
-    tg_id   = query.from_user.id
-    db_user = db.get_user(tg_id)
-    gen     = db.get_general_budget()
-    personal = db_user["budget"] if db_user else 0.0
-
-    text = (
-        f"⚙️ *Налаштування бюджету*\n\n"
-        f"Загальний бюджет:     `{gen:.2f} грн`\n"
-        f"Ваш особистий бюджет: `{personal:.2f} грн`\n\n"
-        "Що змінити?"
-    )
-    await query.edit_message_text(
-        text,
+        "⚙️ *Налаштування*\n\nОберіть дію:",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("🌐 Загальний бюджет",       callback_data="set_budget_general")],
-            [InlineKeyboardButton("👤 Мій особистий бюджет",   callback_data="set_budget_personal")],
-            [InlineKeyboardButton("🔙 Назад",                  callback_data="cancel_to_menu")],
+            [InlineKeyboardButton("🗑 Видалити запис",   callback_data="dl|0")],
+            [InlineKeyboardButton("💰 Встановити бюджет", callback_data="settings_budget")],
+            [InlineKeyboardButton("🔙 Назад",             callback_data="main_menu")],
         ]),
     )
+
+
+# ── Delete list ───────────────────────────────────────────────────────────────
+async def _show_del_list(query, page: int):
+    offset = page * db.PAGE_SIZE
+    rows   = db.get_transactions_paged(limit=db.PAGE_SIZE, offset=offset)
+    total  = db.count_transactions()
+
+    text = "🗑 *Оберіть запис для видалення:*\n"
+    buttons = []
+    for r in rows:
+        emoji = "➖" if r["type"] == "expense" else "➕"
+        cat   = CAT_NAMES.get(r["category"], r["category"])
+        wlbl  = wallet_label(r["wallet"])
+        date  = r["created_at"][5:10] if r["created_at"] else ""
+        note  = f" {r['note']}" if r["note"] else ""
+        label = f"{emoji} {r['amount']:.0f}грн {cat} {wlbl}{note} {date}"
+        buttons.append([InlineKeyboardButton(label, callback_data=f"di|{r['id']}")])
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️ Новіші", callback_data=f"dl|{page - 1}"))
+    if offset + db.PAGE_SIZE < total:
+        nav.append(InlineKeyboardButton("Старіші ▶️", callback_data=f"dl|{page + 1}"))
+    if nav:
+        buttons.append(nav)
+
+    if not rows:
+        text += "\nЗаписів немає."
+
+    buttons.append([InlineKeyboardButton("🔙 Назад", callback_data="settings")])
+    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def del_list_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    page = int(query.data.split("|")[1])
+    await _show_del_list(query, page)
+
+
+async def del_item_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    trans_id = int(query.data.split("|")[1])
+    deleted  = db.delete_transaction_by_id(trans_id)
+    await query.answer("✅ Видалено" if deleted else "❌ Не знайдено", show_alert=True)
+    await _show_del_list(query, 0)
+
+
+# ── Budget flow (ConversationHandler) ─────────────────────────────────────────
+async def budget_menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    return await _render_budget_menu(query)
+
+
+async def _render_budget_menu(query):
+    gen   = db.get_general_budget()
+    users = db.get_all_users()
+
+    text = "💰 *Місячний бюджет витрат*\n\n"
+    text += f"🏦 Загальний: `{gen:,.0f} грн`\n"
+    for u in users:
+        text += f"👤 {uname(u['telegram_id'])}: `{u['budget']:,.0f} грн`\n"
+    text += "\nОберіть чий бюджет змінити:"
+
+    rows = [[InlineKeyboardButton("🏦 Загальний", callback_data="bw_general")]]
+    for u in db.get_all_users():
+        tg_id = u["telegram_id"]
+        rows.append([InlineKeyboardButton(f"👤 {uname(tg_id)}", callback_data=f"bw_{tg_id}")])
+    rows.append([InlineKeyboardButton("🔙 Назад", callback_data="cancel_to_menu")])
+
+    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(rows))
     return B_TYPE
 
 
-async def budget_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def budget_who_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    return await _render_budget_menu(query, context)
+    who = query.data.replace("bw_", "")
+    context.user_data["budget_who"] = who
 
+    if who == "general":
+        current = db.get_general_budget()
+        name    = "Загальний"
+    else:
+        u       = db.get_user(int(who))
+        current = u["budget"] if u else 0
+        name    = uname(int(who))
 
-async def budget_general_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    context.user_data["budget_type"] = "general"
-    current = db.get_general_budget()
     await query.edit_message_text(
-        f"🌐 *Загальний бюджет*\nПоточне значення: `{current:.2f} грн`\n\nВведіть нову суму:",
+        f"💰 *{name}*\nПоточний бюджет: `{current:,.0f} грн`\n\nВведіть новий місячний ліміт витрат (грн):",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("🔙 Назад", callback_data="back_to_budget"),
+            InlineKeyboardButton("🔙 Назад", callback_data="settings_budget")
         ]]),
     )
     return B_AMOUNT
-
-
-async def budget_personal_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    context.user_data["budget_type"] = "personal"
-    db_user = db.get_user(query.from_user.id)
-    current = db_user["budget"] if db_user else 0.0
-    await query.edit_message_text(
-        f"👤 *Мій особистий бюджет*\nПоточне значення: `{current:.2f} грн`\n\nВведіть нову суму:",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("🔙 Назад", callback_data="back_to_budget"),
-        ]]),
-    )
-    return B_AMOUNT
-
-
-async def back_to_budget_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    return await _render_budget_menu(query, context)
 
 
 async def budget_amount_entered(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -473,16 +525,19 @@ async def budget_amount_entered(update: Update, context: ContextTypes.DEFAULT_TY
         await update.message.reply_text("❌ Введіть невід'ємне число:")
         return B_AMOUNT
 
-    btype = context.user_data.get("budget_type", "general")
-    if btype == "general":
+    who = context.user_data.get("budget_who", "general")
+    if who == "general":
         db.set_general_budget(amount)
-        msg = f"✅ Загальний бюджет: *{amount:.2f} грн*"
+        name = "Загальний"
     else:
-        db.set_user_budget(update.effective_user.id, amount)
-        msg = f"✅ Ваш особистий бюджет: *{amount:.2f} грн*"
+        db.set_user_budget(int(who), amount)
+        name = uname(int(who))
 
     context.user_data.clear()
-    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_kb())
+    await update.message.reply_text(
+        f"✅ Бюджет *{name}*: `{amount:,.0f} грн/місяць`",
+        parse_mode="Markdown", reply_markup=main_kb(),
+    )
     return ConversationHandler.END
 
 
@@ -498,18 +553,22 @@ def main():
         ],
         states={
             T_CATEGORY: [
-                CallbackQueryHandler(category_chosen,  pattern="^cat_"),
-                CallbackQueryHandler(cancel_to_menu,   pattern="^cancel_to_menu$"),
+                CallbackQueryHandler(category_chosen, pattern="^cat_"),
+                CallbackQueryHandler(cancel_to_menu,  pattern="^cancel_to_menu$"),
             ],
             T_AMOUNT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, amount_entered),
-                CallbackQueryHandler(back_to_cats,     pattern="^back_to_cats$"),
-                CallbackQueryHandler(cancel_to_menu,   pattern="^cancel_to_menu$"),
+                CallbackQueryHandler(back_to_cats,    pattern="^back_to_cats$"),
+                CallbackQueryHandler(cancel_to_menu,  pattern="^cancel_to_menu$"),
             ],
             T_NOTE: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, note_entered),
-                CallbackQueryHandler(skip_note_cb,     pattern="^skip_note$"),
-                CallbackQueryHandler(cancel_to_menu,   pattern="^cancel_to_menu$"),
+                CallbackQueryHandler(skip_note_cb,    pattern="^skip_note$"),
+                CallbackQueryHandler(cancel_to_menu,  pattern="^cancel_to_menu$"),
+            ],
+            T_WHO: [
+                CallbackQueryHandler(who_chosen,      pattern="^who_"),
+                CallbackQueryHandler(cancel_to_menu,  pattern="^cancel_to_menu$"),
             ],
         },
         fallbacks=[
@@ -520,18 +579,17 @@ def main():
 
     budget_conv = ConversationHandler(
         entry_points=[
-            CallbackQueryHandler(budget_start, pattern="^budget$"),
+            CallbackQueryHandler(budget_menu_cb, pattern="^settings_budget$"),
         ],
         states={
             B_TYPE: [
-                CallbackQueryHandler(budget_general_cb,  pattern="^set_budget_general$"),
-                CallbackQueryHandler(budget_personal_cb, pattern="^set_budget_personal$"),
-                CallbackQueryHandler(cancel_to_menu,     pattern="^cancel_to_menu$"),
+                CallbackQueryHandler(budget_who_cb,  pattern="^bw_"),
+                CallbackQueryHandler(cancel_to_menu, pattern="^cancel_to_menu$"),
             ],
             B_AMOUNT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, budget_amount_entered),
-                CallbackQueryHandler(back_to_budget_cb,  pattern="^back_to_budget$"),
-                CallbackQueryHandler(cancel_to_menu,     pattern="^cancel_to_menu$"),
+                CallbackQueryHandler(budget_menu_cb, pattern="^settings_budget$"),
+                CallbackQueryHandler(cancel_to_menu, pattern="^cancel_to_menu$"),
             ],
         },
         fallbacks=[
@@ -545,11 +603,15 @@ def main():
     app.add_handler(CommandHandler("cancel", cancel_command))
     app.add_handler(transaction_conv)
     app.add_handler(budget_conv)
-    app.add_handler(CallbackQueryHandler(balance_cb,   pattern="^balance$"))
-    app.add_handler(CallbackQueryHandler(stats_cb,     pattern="^stats$"))
-    app.add_handler(CallbackQueryHandler(recent_cb,    pattern="^recent$"))
-    app.add_handler(CallbackQueryHandler(undo_cb,      pattern="^undo$"))
-    app.add_handler(CallbackQueryHandler(main_menu_cb, pattern="^main_menu$"))
+    app.add_handler(CallbackQueryHandler(balance_cb,     pattern="^balance$"))
+    app.add_handler(CallbackQueryHandler(stats_who_cb,   pattern="^stats_who$"))
+    app.add_handler(CallbackQueryHandler(stats_show_cb,  pattern=r"^s[wm]\|"))
+    app.add_handler(CallbackQueryHandler(settings_cb,    pattern="^settings$"))
+    app.add_handler(CallbackQueryHandler(del_list_cb,    pattern=r"^dl\|"))
+    app.add_handler(CallbackQueryHandler(del_item_cb,    pattern=r"^di\|"))
+    app.add_handler(CallbackQueryHandler(noop_cb,        pattern="^noop$"))
+    app.add_handler(CallbackQueryHandler(main_menu_cb,   pattern="^main_menu$"))
+    app.add_handler(CallbackQueryHandler(cancel_to_menu, pattern="^cancel_to_menu$"))
 
     logger.info("Bot started.")
     app.run_polling(drop_pending_updates=True)
